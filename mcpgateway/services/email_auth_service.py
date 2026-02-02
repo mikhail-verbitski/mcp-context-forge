@@ -835,7 +835,7 @@ class EmailAuthService:
 
             # Delete the user
             self.db.delete(user)
-            self.db.commit()
+            self.db.flush()  # Flush to ensure deletions are registered, but don't commit (get_db will do it)
 
             # Invalidate all auth caches for deleted user
             try:
@@ -855,7 +855,7 @@ class EmailAuthService:
             return True
 
         except Exception as e:
-            self.db.rollback()
+            # Don't rollback here - get_db() dependency will handle it
             logger.error(f"Error deleting user {email}: {e}")
             raise
 

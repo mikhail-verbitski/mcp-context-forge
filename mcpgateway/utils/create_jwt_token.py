@@ -109,12 +109,11 @@ def _create_jwt_token(
     """
     # Validate JWT configuration before creating token
     # First-Party
-    from mcpgateway.utils.jwt_config_helper import get_jwt_private_key_or_secret, validate_jwt_algo_and_keys
+    from mcpgateway.utils.jwt_config_helper import get_jwt_private_key_or_secret, validate_jwt_signing_algo_and_keys
 
-    validate_jwt_algo_and_keys()
+    validate_jwt_signing_algo_and_keys()
     secret = get_jwt_private_key_or_secret()
-    # Use the configured algorithm, not the passed parameter
-    algorithm = settings.jwt_algorithm
+    algorithm = settings.jwt_signing_algorithm or settings.jwt_algorithm
 
     payload = data.copy()
     now = _dt.datetime.now(_dt.timezone.utc)

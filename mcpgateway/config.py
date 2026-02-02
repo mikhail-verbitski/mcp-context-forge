@@ -181,7 +181,11 @@ class Settings(BaseSettings):
     basic_auth_password: SecretStr = Field(default=SecretStr("changeme"))
     jwt_algorithm: str = "HS256"
     jwt_secret_key: SecretStr = Field(default=SecretStr("my-test-key"))
+    jwt_signing_algorithm: Optional[str] = Field(default=None, description="JWT signing algorithm for local tokens")
+    jwt_signing_secret_key: Optional[SecretStr] = Field(default=None, description="JWT signing secret key for local tokens")
+    jwt_signing_private_key_path: str = ""
     jwt_public_key_path: str = ""
+    jwt_public_key: Optional[SecretStr] = Field(default=None, description="JWT public key content (PEM format)")
     jwt_private_key_path: str = ""
     jwt_audience: str = "mcpgateway-api"
     jwt_issuer: str = "mcpgateway"
@@ -514,7 +518,7 @@ class Settings(BaseSettings):
             return [x.strip() for x in v.split(",") if x.strip()]
         return v
 
-    @field_validator("jwt_secret_key", "auth_encryption_secret")
+    @field_validator("jwt_secret_key", "jwt_signing_secret_key", "auth_encryption_secret")
     @classmethod
     def validate_secrets(cls, v: Any, info: ValidationInfo) -> SecretStr:
         """
@@ -684,6 +688,17 @@ class Settings(BaseSettings):
         if self.debug and not self.dev_mode:
             logger.warning("🐛 SECURITY WARNING: Debug mode is enabled in non-dev mode. This may leak sensitive information! Set DEBUG=false for production.")
 
+        return self
+
+    @model_validator(mode="after")
+    def normalize_jwt_signing(self) -> Self:
+        if not self.jwt_signing_algorithm:
+            if self.jwt_algorithm and self.jwt_algorithm.upper().startswith("HS"):
+                self.jwt_signing_algorithm = self.jwt_algorithm
+            else:
+                self.jwt_signing_algorithm = "HS256"
+        if self.jwt_signing_secret_key is None:
+            self.jwt_signing_secret_key = self.jwt_secret_key
         return self
 
     def get_security_warnings(self) -> List[str]:
@@ -889,6 +904,7 @@ class Settings(BaseSettings):
         le=1048576,  # Max 1MB
         description="Maximum request body size to log in detailed mode (bytes). Separate from log_max_size_mb which is for file rotation.",
     )
+    enable_detailed_request_logging: bool = Field(default=False, description="Enable detailed request logging middleware for all requests with sensitive data masking")
 
     # Log Buffer (for in-memory storage in admin UI)
     log_buffer_size_mb: float = 1.0  # Size of in-memory log buffer in MB
@@ -1212,7 +1228,7 @@ class Settings(BaseSettings):
     # Env: GATEWAY_HEALTH_CHECK_TIMEOUT
     gateway_health_check_timeout: float = 5.0
     # Consecutive failures before marking gateway offline
-    unhealthy_threshold: int = 3
+    unhealthy_threshold: int = -1
     # Max concurrent health checks per worker
     max_concurrent_health_checks: int = 10
 
@@ -1340,6 +1356,12 @@ class Settings(BaseSettings):
     # Well-Known URI Configuration
     # ===================================
 
+    # OAuth Resource Metadata Configuration (RFC 9728)
+    oauth_resource_url: Optional[str] = Field(default=None, description="Canonical MCP resource URL used in OAuth resource metadata")
+    oauth_authorization_servers: str = Field(default="[]", description="JSON array of OAuth issuer URLs for authorization_servers")
+    oauth_scopes_supported: str = Field(default='["mcp:read"]', description="JSON array of OAuth scopes supported by the MCP resource")
+    oauth_resource_documentation: Optional[str] = Field(default=None, description="Optional documentation URL for the OAuth resource")
+
     # Enable well-known URI endpoints
     well_known_enabled: bool = True
 
@@ -1417,6 +1439,24 @@ Disallow: /
         except orjson.JSONDecodeError:
             logger.error(f"Invalid JSON in WELL_KNOWN_CUSTOM_FILES: {self.well_known_custom_files}")
             return {}
+
+    @property
+    def oauth_authorization_servers_list(self) -> List[str]:
+        """Parse authorization_servers from JSON string."""
+        try:
+            return orjson.loads(self.oauth_authorization_servers) if self.oauth_authorization_servers else []
+        except orjson.JSONDecodeError:
+            logger.error(f"Invalid JSON in OAUTH_AUTHORIZATION_SERVERS: {self.oauth_authorization_servers}")
+            return []
+
+    @property
+    def oauth_scopes_supported_list(self) -> List[str]:
+        """Parse scopes_supported from JSON string."""
+        try:
+            return orjson.loads(self.oauth_scopes_supported) if self.oauth_scopes_supported else []
+        except orjson.JSONDecodeError:
+            logger.error(f"Invalid JSON in OAUTH_SCOPES_SUPPORTED: {self.oauth_scopes_supported}")
+            return []
 
     @field_validator("well_known_security_txt_enabled", mode="after")
     @classmethod

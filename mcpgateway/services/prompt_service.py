@@ -987,6 +987,8 @@ class PromptService:
                 access_conditions = [
                     and_(DbPrompt.team_id == team_id, DbPrompt.visibility.in_(["team", "public"])),
                     and_(DbPrompt.team_id == team_id, DbPrompt.owner_email == user_email),
+                    # Also include public prompts (accessible by everyone regardless of team)
+                    DbPrompt.visibility == "public",
                 ]
                 query = query.where(or_(*access_conditions))
             else:

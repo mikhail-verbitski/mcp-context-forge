@@ -30,6 +30,7 @@ from mcpgateway.config import settings
 from mcpgateway.db import PendingUserApproval, SSOAuthSession, SSOProvider, utc_now
 from mcpgateway.services.email_auth_service import EmailAuthService
 from mcpgateway.services.encryption_service import get_encryption_service
+from mcpgateway.services.permission_service import PermissionService
 from mcpgateway.utils.create_jwt_token import create_jwt_token
 
 # Logger
@@ -750,8 +751,13 @@ class SSOService:
         namespaces.append("public")
         token_data["namespaces"] = namespaces
 
-        # Add scopes
-        token_data["scopes"] = {"server_id": None, "permissions": ["*"] if user.is_admin else [], "ip_restrictions": [], "time_restrictions": {}}
+        # Get user permissions from RBAC system
+        permission_service = PermissionService(self.db)
+        user_permissions = await permission_service.get_user_permissions(user.email)
+        permissions_list = list(user_permissions) if user_permissions else []
+
+        # Add scopes with actual permissions
+        token_data["scopes"] = {"server_id": None, "permissions": ["*"] if user.is_admin else permissions_list, "ip_restrictions": [], "time_restrictions": {}}
 
         # Create JWT token
         token = await create_jwt_token(token_data)

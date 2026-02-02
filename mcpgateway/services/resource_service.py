@@ -908,6 +908,8 @@ class ResourceService:
                 access_conditions = [
                     and_(DbResource.team_id == team_id, DbResource.visibility.in_(["team", "public"])),
                     and_(DbResource.team_id == team_id, DbResource.owner_email == user_email),
+                    # Also include public resources (accessible by everyone regardless of team)
+                    DbResource.visibility == "public",
                 ]
                 query = query.where(or_(*access_conditions))
             else:

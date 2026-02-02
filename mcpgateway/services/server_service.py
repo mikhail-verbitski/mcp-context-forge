@@ -768,6 +768,8 @@ class ServerService:
                 access_conditions = [
                     and_(DbServer.team_id == team_id, DbServer.visibility.in_(["team", "public"])),
                     and_(DbServer.team_id == team_id, DbServer.owner_email == user_email),
+                    # Also include public servers (accessible by everyone regardless of team)
+                    DbServer.visibility == "public",
                 ]
                 query = query.where(or_(*access_conditions))
             else:

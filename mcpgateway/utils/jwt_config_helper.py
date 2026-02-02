@@ -12,6 +12,7 @@ Configuration is validated once and cached for performance.
 # Standard
 from functools import lru_cache
 from pathlib import Path
+from typing import Set
 
 # First-Party
 from mcpgateway.config import settings
@@ -32,7 +33,7 @@ class JWTConfigurationError(Exception):
 
 @lru_cache(maxsize=1)
 def _get_validated_config() -> str:
-    """Validate and cache JWT configuration at first call.
+    """Validate and cache JWT verification configuration at first call.
 
     Returns:
         The validated algorithm string.
@@ -47,13 +48,13 @@ def _get_validated_config() -> str:
         if not secret_key:
             raise JWTConfigurationError(f"JWT algorithm {algorithm} requires jwt_secret_key to be set")
     else:
-        _validate_asymmetric_keys(algorithm)
+        _validate_asymmetric_verification_keys(algorithm)
 
     return algorithm
 
 
 def validate_jwt_algo_and_keys() -> None:
-    """Validate JWT algorithm and key configuration.
+    """Validate JWT verification algorithm and key configuration.
 
     This function is cached after first successful call. Subsequent calls
     are no-ops. Use clear_jwt_caches() to reset if configuration changes.
@@ -65,8 +66,33 @@ def validate_jwt_algo_and_keys() -> None:
     _get_validated_config()
 
 
-def _validate_asymmetric_keys(algorithm: str) -> None:
-    """Validate asymmetric key configuration.
+@lru_cache(maxsize=2)
+def validate_jwt_verification_algo_and_keys(algorithm: str) -> None:
+    """Validate JWT verification configuration for a specific algorithm."""
+    alg = algorithm.upper()
+    if alg.startswith("HS"):
+        secret_key = settings.jwt_secret_key.get_secret_value() if hasattr(settings.jwt_secret_key, "get_secret_value") else settings.jwt_secret_key
+        if not secret_key:
+            raise JWTConfigurationError(f"JWT algorithm {alg} requires jwt_secret_key to be set")
+    else:
+        _validate_asymmetric_verification_keys(alg)
+
+
+@lru_cache(maxsize=1)
+def validate_jwt_signing_algo_and_keys() -> None:
+    """Validate JWT signing algorithm and key configuration."""
+    algorithm = (settings.jwt_signing_algorithm or settings.jwt_algorithm).upper()
+    if algorithm.startswith("HS"):
+        secret_key = settings.jwt_signing_secret_key or settings.jwt_secret_key
+        secret_value = secret_key.get_secret_value() if hasattr(secret_key, "get_secret_value") else secret_key
+        if not secret_value:
+            raise JWTConfigurationError(f"JWT algorithm {algorithm} requires jwt_signing_secret_key to be set")
+    else:
+        _validate_asymmetric_signing_keys(algorithm)
+
+
+def _validate_asymmetric_verification_keys(algorithm: str) -> None:
+    """Validate asymmetric key configuration for verification.
 
     Args:
         algorithm: JWT algorithm being used
@@ -75,23 +101,29 @@ def _validate_asymmetric_keys(algorithm: str) -> None:
         JWTConfigurationError: If key paths are not configured
         FileNotFoundError: If key files don't exist
     """
-    if not settings.jwt_public_key_path or not settings.jwt_private_key_path:
-        raise JWTConfigurationError(f"JWT algorithm {algorithm} requires both jwt_public_key_path and jwt_private_key_path to be set")
+    if not settings.jwt_public_key_path and not settings.jwt_public_key:
+        raise JWTConfigurationError(f"JWT algorithm {algorithm} requires jwt_public_key or jwt_public_key_path to be set")
 
     # Resolve paths
-    public_key_path = Path(settings.jwt_public_key_path)
-    private_key_path = Path(settings.jwt_private_key_path)
+    if settings.jwt_public_key_path:
+        public_key_path = Path(settings.jwt_public_key_path)
+        if not public_key_path.is_absolute():
+            public_key_path = Path.cwd() / public_key_path
+        if not public_key_path.is_file():
+            raise JWTConfigurationError(f"JWT public key path is invalid: {public_key_path}")
 
-    if not public_key_path.is_absolute():
-        public_key_path = Path.cwd() / public_key_path
+
+def _validate_asymmetric_signing_keys(algorithm: str) -> None:
+    """Validate asymmetric key configuration for signing."""
+    if not settings.jwt_signing_private_key_path:
+        raise JWTConfigurationError(f"JWT algorithm {algorithm} requires jwt_signing_private_key_path to be set")
+
+    private_key_path = Path(settings.jwt_signing_private_key_path)
     if not private_key_path.is_absolute():
         private_key_path = Path.cwd() / private_key_path
 
-    if not public_key_path.is_file():
-        raise JWTConfigurationError(f"JWT public key path is invalid: {public_key_path}")
-
     if not private_key_path.is_file():
-        raise JWTConfigurationError(f"JWT private key path is invalid: {private_key_path}")
+        raise JWTConfigurationError(f"JWT signing private key path is invalid: {private_key_path}")
 
 
 @lru_cache(maxsize=1)
@@ -109,13 +141,14 @@ def get_jwt_private_key_or_secret() -> str:
         >>> isinstance(result, str)
         True
     """
-    algorithm = settings.jwt_algorithm.upper()
+    algorithm = (settings.jwt_signing_algorithm or settings.jwt_algorithm).upper()
 
     if algorithm.startswith("HS"):
         # Handle SecretStr type from Pydantic v2
-        return settings.jwt_secret_key.get_secret_value() if hasattr(settings.jwt_secret_key, "get_secret_value") else settings.jwt_secret_key
+        secret_key = settings.jwt_signing_secret_key or settings.jwt_secret_key
+        return secret_key.get_secret_value() if hasattr(secret_key, "get_secret_value") else secret_key
 
-    path = Path(settings.jwt_private_key_path)
+    path = Path(settings.jwt_signing_private_key_path)
     if not path.is_absolute():
         path = Path.cwd() / path
     with open(path, "r") as f:
@@ -140,8 +173,11 @@ def get_jwt_public_key_or_secret() -> str:
     algorithm = settings.jwt_algorithm.upper()
 
     if algorithm.startswith("HS"):
-        # Handle SecretStr type from Pydantic v2
-        return settings.jwt_secret_key.get_secret_value() if hasattr(settings.jwt_secret_key, "get_secret_value") else settings.jwt_secret_key
+        secret_key = settings.jwt_secret_key
+        return secret_key.get_secret_value() if hasattr(secret_key, "get_secret_value") else secret_key
+
+    if settings.jwt_public_key:
+        return settings.jwt_public_key.get_secret_value() if hasattr(settings.jwt_public_key, "get_secret_value") else settings.jwt_public_key
 
     path = Path(settings.jwt_public_key_path)
     if not path.is_absolute():
@@ -161,5 +197,30 @@ def clear_jwt_caches() -> None:
     Note: In production, JWT config/key changes require application restart.
     """
     _get_validated_config.cache_clear()
+    validate_jwt_verification_algo_and_keys.cache_clear()
+    validate_jwt_signing_algo_and_keys.cache_clear()
     get_jwt_public_key_or_secret.cache_clear()
     get_jwt_private_key_or_secret.cache_clear()
+
+
+def get_jwt_verification_key(algorithm: str) -> str:
+    """Get verification key for a specific algorithm."""
+    alg = algorithm.upper()
+    if alg.startswith("HS"):
+        secret_key = settings.jwt_signing_secret_key or settings.jwt_secret_key
+        return secret_key.get_secret_value() if hasattr(secret_key, "get_secret_value") else secret_key
+    if settings.jwt_public_key:
+        return settings.jwt_public_key.get_secret_value() if hasattr(settings.jwt_public_key, "get_secret_value") else settings.jwt_public_key
+    path = Path(settings.jwt_public_key_path)
+    if not path.is_absolute():
+        path = Path.cwd() / path
+    with open(path, "r") as f:
+        return f.read()
+
+
+def get_allowed_jwt_algorithms() -> Set[str]:
+    """Return allowed JWT algorithms for verification."""
+    algs = {settings.jwt_algorithm.upper()}
+    if settings.jwt_signing_algorithm:
+        algs.add(settings.jwt_signing_algorithm.upper())
+    return algs

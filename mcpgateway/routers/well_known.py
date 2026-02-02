@@ -15,8 +15,8 @@ from datetime import datetime, timedelta, timezone
 from typing import Optional
 
 # Third-Party
-from fastapi import APIRouter, Depends, HTTPException, Request, Response
-from fastapi.responses import PlainTextResponse
+from fastapi import APIRouter, Depends, HTTPException, Request, Response, status
+from fastapi.responses import JSONResponse, PlainTextResponse
 
 # First-Party
 from mcpgateway.config import settings
@@ -36,7 +36,49 @@ WELL_KNOWN_REGISTRY = {
     "ai.txt": {"content_type": "text/plain", "description": "AI usage policies", "rfc": "Draft"},
     "dnt-policy.txt": {"content_type": "text/plain", "description": "Do Not Track policy", "rfc": "W3C"},
     "change-password": {"content_type": "text/plain", "description": "Change password URL", "rfc": "RFC 8615"},
+    "openid-configuration": {"content_type": "application/json", "description": "OpenID Provider configuration", "rfc": "OpenID Connect Discovery"},
 }
+
+
+@router.get("/.well-known/oauth-protected-resource", include_in_schema=False)
+async def get_oauth_protected_resource(response: Response, request: Request):  # noqa: ARG001
+    """Serve OAuth protected resource metadata (RFC 9728)."""
+    if not settings.well_known_enabled:
+        raise HTTPException(status_code=404, detail="Not found")
+
+    resource_url = settings.oauth_resource_url
+    authorization_servers = settings.oauth_authorization_servers_list
+
+    if not resource_url or not authorization_servers:
+        raise HTTPException(status_code=404, detail="OAuth resource metadata not configured")
+
+    payload = {
+        "resource": resource_url,
+        "authorization_servers": authorization_servers
+    }
+
+    scopes = settings.oauth_scopes_supported_list
+    if scopes:
+        payload["scopes_supported"] = scopes
+
+    if settings.oauth_resource_documentation:
+        payload["resource_documentation"] = settings.oauth_resource_documentation
+
+    return JSONResponse(content=payload)
+
+
+@router.head("/.well-known/oauth-protected-resource", include_in_schema=False)
+async def head_oauth_protected_resource(response: Response, request: Request):  # noqa: ARG001
+    """Handle HEAD requests for OAuth protected resource metadata."""
+    if not settings.well_known_enabled:
+        raise HTTPException(status_code=404, detail="Not found")
+
+    resource_url = settings.oauth_resource_url
+    authorization_servers = settings.oauth_authorization_servers_list
+    if not resource_url or not authorization_servers:
+        raise HTTPException(status_code=404, detail="OAuth resource metadata not configured")
+
+    return Response(status_code=status.HTTP_204_NO_CONTENT)
 
 
 def validate_security_txt(content: str) -> Optional[str]:
@@ -126,6 +168,13 @@ async def get_well_known_file(filename: str, response: Response, request: Reques
 
         return PlainTextResponse(content=content, media_type="text/plain; charset=utf-8", headers=common_headers)
 
+    # Handle OpenID configuration (return resource metadata JSON)
+    elif filename == "openid-configuration":
+        payload = await get_oauth_protected_resource(response, request)
+        if isinstance(payload, JSONResponse):
+            return payload
+        return JSONResponse(content=payload)
+
     # Handle custom files
     elif filename in settings.custom_well_known_files:
         content = settings.custom_well_known_files[filename]
@@ -165,6 +214,9 @@ async def get_well_known_status(user: str = Depends(require_auth)):
     # Conditionally available
     if settings.well_known_security_txt_enabled:
         configured_files.append({"path": "/.well-known/security.txt", "enabled": True, "description": "Security contact information", "cache_max_age": settings.well_known_cache_max_age})
+
+    if settings.oauth_authorization_servers_list:
+        configured_files.append({"path": "/.well-known/openid-configuration", "enabled": True, "description": "OpenID Provider configuration", "cache_max_age": settings.well_known_cache_max_age})
 
     # Custom files
     for filename in settings.custom_well_known_files:

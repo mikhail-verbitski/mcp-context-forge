@@ -471,6 +471,8 @@ class A2AAgentService:
                 access_conditions = [
                     and_(DbA2AAgent.team_id == team_id, DbA2AAgent.visibility.in_(["team", "public"])),
                     and_(DbA2AAgent.team_id == team_id, DbA2AAgent.owner_email == user_email),
+                    # Also include public agents (accessible by everyone regardless of team)
+                    DbA2AAgent.visibility == "public",
                 ]
                 query = query.where(or_(*access_conditions))
             else:
