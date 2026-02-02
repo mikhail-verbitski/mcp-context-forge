@@ -1659,6 +1659,8 @@ class ToolService:
                 access_conditions = [
                     and_(DbTool.team_id == team_id, DbTool.visibility.in_(["team", "public"])),
                     and_(DbTool.team_id == team_id, DbTool.owner_email == user_email),
+                    # Also include public tools (accessible by everyone regardless of team)
+                    DbTool.visibility == "public",
                 ]
                 query = query.where(or_(*access_conditions))
             else:

@@ -686,3 +686,56 @@ async def delete_registered_client(client_id: str, current_user: EmailUserRespon
         logger.error(f"Failed to delete registered client {client_id}: {e}")
         db.rollback()
         raise HTTPException(status_code=500, detail=f"Failed to delete registered client: {str(e)}")
+
+
+@oauth_router.delete("/tokens/{gateway_id}")
+async def revoke_oauth_token(
+    gateway_id: str,
+    current_user: EmailUserResponse = Depends(get_current_user_with_permissions),
+    db: Session = Depends(get_db),
+) -> Dict[str, Any]:
+    """Revoke OAuth token for a specific gateway and current user.
+
+    This endpoint removes the OAuth access token for the specified gateway,
+    effectively logging out the user from that OAuth-protected service.
+
+    Args:
+        gateway_id: ID of the gateway to revoke OAuth token for
+        current_user: The authenticated user whose token should be revoked
+        db: Database session
+
+    Returns:
+        Dict containing success status and message
+
+    Raises:
+        HTTPException: If gateway not found or token revocation fails
+    """
+    try:
+        # First-Party
+        from mcpgateway.db import OAuthToken
+
+        # Find the OAuth token for this user and gateway
+        token_record = db.execute(
+            select(OAuthToken).where(
+                OAuthToken.gateway_id == gateway_id,
+                OAuthToken.app_user_email == current_user.get("email")
+            )
+        ).scalar_one_or_none()
+
+        if not token_record:
+            raise HTTPException(status_code=404, detail=f"No OAuth token found for gateway {gateway_id}")
+
+        # Delete the token
+        db.delete(token_record)
+        db.commit()
+
+        logger.info(f"Revoked OAuth token for gateway {gateway_id}, user {current_user.get('email')}")
+
+        return {"success": True, "message": f"OAuth token revoked for gateway {gateway_id}"}
+
+    except HTTPException:
+        raise
+    except Exception as e:
+        logger.error(f"Failed to revoke OAuth token for gateway {gateway_id}: {e}")
+        db.rollback()
+        raise HTTPException(status_code=500, detail=f"Failed to revoke OAuth token: {str(e)}")

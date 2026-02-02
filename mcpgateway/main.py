@@ -38,7 +38,7 @@ from urllib.parse import urlparse, urlunparse
 import uuid
 
 # Third-Party
-from fastapi import APIRouter, Body, Depends, FastAPI, HTTPException, Query, Request, status, WebSocket, WebSocketDisconnect
+from fastapi import APIRouter, Body, Depends, FastAPI, HTTPException, Query, Request, Response, status, WebSocket, WebSocketDisconnect
 from fastapi.background import BackgroundTasks
 from fastapi.exception_handlers import request_validation_exception_handler as fastapi_default_validation_handler
 from fastapi.exceptions import RequestValidationError
@@ -82,7 +82,7 @@ from mcpgateway.middleware.token_scoping import token_scoping_middleware
 from mcpgateway.middleware.validation_middleware import ValidationMiddleware
 from mcpgateway.observability import init_telemetry
 from mcpgateway.plugins.framework import PluginError, PluginManager, PluginViolationError
-from mcpgateway.routers.well_known import router as well_known_router
+from mcpgateway.routers.well_known import get_oauth_protected_resource, get_well_known_file, head_oauth_protected_resource, router as well_known_router
 from mcpgateway.schemas import (
     A2AAgentCreate,
     A2AAgentRead,
@@ -2173,6 +2173,13 @@ async def delete_server(
         raise HTTPException(status_code=400, detail=str(e))
 
 
+@server_router.head("/{server_id}/sse")
+@require_permission("servers.use")
+async def sse_head_endpoint(request: Request, server_id: str, user=Depends(get_current_user_with_permissions)):
+    """Handle HEAD requests for SSE endpoint to support OAuth detection."""
+    return Response(status_code=status.HTTP_204_NO_CONTENT)
+
+
 @server_router.get("/{server_id}/sse")
 @require_permission("servers.use")
 async def sse_endpoint(request: Request, server_id: str, user=Depends(get_current_user_with_permissions)):
@@ -2210,6 +2217,50 @@ async def sse_endpoint(request: Request, server_id: str, user=Depends(get_curren
     except Exception as e:
         logger.error(f"SSE connection error: {e}")
         raise HTTPException(status_code=500, detail="SSE connection failed")
+
+
+@server_router.post("/{server_id}/sse")
+@require_permission("servers.use")
+async def sse_post_endpoint(request: Request, server_id: str, user=Depends(get_current_user_with_permissions)):
+    """Return a method error for POST to SSE while preserving OAuth auth flow."""
+    logger.debug("POST not supported for SSE: %s", server_id)
+    return Response(status_code=status.HTTP_405_METHOD_NOT_ALLOWED, headers={"Allow": "GET, HEAD"})
+
+
+@server_router.get("/{server_id}/sse/.well-known/oauth-protected-resource", include_in_schema=False)
+async def server_sse_oauth_protected_resource(response: Response, request: Request, server_id: str):  # noqa: ARG001
+    """Serve OAuth protected resource metadata for server SSE endpoints."""
+    return await get_oauth_protected_resource(response, request)
+
+
+@server_router.head("/{server_id}/sse/.well-known/oauth-protected-resource", include_in_schema=False)
+async def server_sse_oauth_protected_resource_head(response: Response, request: Request, server_id: str):  # noqa: ARG001
+    """Handle HEAD requests for server SSE OAuth protected resource metadata."""
+    return await head_oauth_protected_resource(response, request)
+
+
+@server_router.get("/{server_id}/sse/.well-known/{filename:path}", include_in_schema=False)
+async def server_sse_well_known_file(filename: str, response: Response, request: Request, server_id: str):  # noqa: ARG001
+    """Serve well-known files scoped to server SSE endpoints."""
+    return await get_well_known_file(filename, response, request)
+
+
+@server_router.get("/{server_id}/mcp/.well-known/oauth-protected-resource", include_in_schema=False)
+async def server_mcp_oauth_protected_resource(response: Response, request: Request, server_id: str):  # noqa: ARG001
+    """Serve OAuth protected resource metadata for server MCP endpoints."""
+    return await get_oauth_protected_resource(response, request)
+
+
+@server_router.head("/{server_id}/mcp/.well-known/oauth-protected-resource", include_in_schema=False)
+async def server_mcp_oauth_protected_resource_head(response: Response, request: Request, server_id: str):  # noqa: ARG001
+    """Handle HEAD requests for server MCP OAuth protected resource metadata."""
+    return await head_oauth_protected_resource(response, request)
+
+
+@server_router.get("/{server_id}/mcp/.well-known/{filename:path}", include_in_schema=False)
+async def server_mcp_well_known_file(filename: str, response: Response, request: Request, server_id: str):  # noqa: ARG001
+    """Serve well-known files scoped to server MCP endpoints."""
+    return await get_well_known_file(filename, response, request)
 
 
 @server_router.post("/{server_id}/message")

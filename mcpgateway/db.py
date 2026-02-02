@@ -950,6 +950,7 @@ class Permissions:
     SERVERS_UPDATE = "servers.update"
     SERVERS_DELETE = "servers.delete"
     SERVERS_MANAGE = "servers.manage"
+    SERVERS_USE = "servers.use"
 
     # Token permissions
     TOKENS_CREATE = "tokens.create"

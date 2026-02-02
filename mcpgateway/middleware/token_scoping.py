@@ -73,6 +73,17 @@ _PERMISSION_PATTERNS: List[Tuple[str, Pattern[str], str]] = [
     ("POST", re.compile(r"^/prompts(?:$|/)"), Permissions.PROMPTS_CREATE),
     ("PUT", re.compile(r"^/prompts/[^/]+(?:$|/)"), Permissions.PROMPTS_UPDATE),
     ("DELETE", re.compile(r"^/prompts/[^/]+(?:$|/)"), Permissions.PROMPTS_DELETE),
+    # MCP protocol endpoints (must be before general server management patterns)
+    # SSE transport endpoints
+    ("GET", re.compile(r"^/servers/[^/]+/sse(?:$|/)"), Permissions.SERVERS_USE),
+    ("HEAD", re.compile(r"^/servers/[^/]+/sse(?:$|/)"), Permissions.SERVERS_USE),
+    ("POST", re.compile(r"^/servers/[^/]+/sse(?:$|/)"), Permissions.SERVERS_USE),
+    # Message endpoint for SSE transport
+    ("POST", re.compile(r"^/servers/[^/]+/message(?:$|\?)"), Permissions.SERVERS_USE),
+    # Streamable HTTP transport endpoint
+    ("GET", re.compile(r"^/servers/[^/]+/mcp(?:$|/)"), Permissions.SERVERS_USE),
+    ("POST", re.compile(r"^/servers/[^/]+/mcp(?:$|/)"), Permissions.SERVERS_USE),
+    ("DELETE", re.compile(r"^/servers/[^/]+/mcp(?:$|/)"), Permissions.SERVERS_USE),
     # Server management permissions
     ("GET", re.compile(r"^/servers(?:$|/)"), Permissions.SERVERS_READ),
     ("POST", re.compile(r"^/servers(?:$|/)"), Permissions.SERVERS_CREATE),

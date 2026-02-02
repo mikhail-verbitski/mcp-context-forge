@@ -27,11 +27,16 @@ from sqlalchemy.orm import Session
 from mcpgateway.config import settings
 from mcpgateway.db import EmailUser, fresh_db_session, SessionLocal
 from mcpgateway.plugins.framework import get_plugin_manager, GlobalContext, HttpAuthResolveUserPayload, HttpHeaderPayload, HttpHookType, PluginViolationError
+from mcpgateway.services.logging_service import LoggingService
 from mcpgateway.utils.correlation_id import get_correlation_id
-from mcpgateway.utils.verify_credentials import verify_jwt_token_cached
+from mcpgateway.utils.verify_credentials import build_www_authenticate_header, verify_jwt_token_cached
 
 # Security scheme
 security = HTTPBearer(auto_error=False)
+
+# Initialize logging service
+logging_service = LoggingService()
+logger = logging_service.get_logger(__name__)
 
 
 def _log_auth_event(
@@ -274,6 +279,7 @@ def _get_user_by_email_sync(email: str) -> Optional[EmailUser]:
     Returns:
         EmailUser if found, None otherwise.
     """
+    logger.debug(f"[DB Query] SELECT * FROM email_users WHERE email = '{email}'")
     with fresh_db_session() as db:
         # Third-Party
         from sqlalchemy import select  # pylint: disable=import-outside-toplevel
@@ -281,6 +287,7 @@ def _get_user_by_email_sync(email: str) -> Optional[EmailUser]:
         result = db.execute(select(EmailUser).where(EmailUser.email == email))
         user = result.scalar_one_or_none()
         if user:
+            logger.debug(f"[DB Query] User found: email='{user.email}', is_active={user.is_active}")
             # Detach from session and return a copy of attributes
             # since the session will be closed
             return EmailUser(
@@ -293,6 +300,8 @@ def _get_user_by_email_sync(email: str) -> Optional[EmailUser]:
                 created_at=user.created_at,
                 updated_at=user.updated_at,
             )
+        else:
+            logger.debug(f"[DB Query] User not found in email_users table for email='{email}'")
         return None
 
 
@@ -319,6 +328,7 @@ def _get_auth_context_batched_sync(email: str, jti: Optional[str] = None) -> Dic
         >>> # result = _get_auth_context_batched_sync("test@example.com", "jti-123")
         >>> # result["is_token_revoked"]  # False if not revoked
     """
+    logger.debug(f"[DB Batched Query] Fetching auth context for email='{email}', jti='{jti}'")
     with fresh_db_session() as db:
         # Third-Party
         from sqlalchemy import select  # pylint: disable=import-outside-toplevel
@@ -337,6 +347,7 @@ def _get_auth_context_batched_sync(email: str, jti: Optional[str] = None) -> Dic
         user = user_result.scalar_one_or_none()
 
         if user:
+            logger.debug(f"[DB Batched Query] User found: email='{user.email}', is_active={user.is_active}")
             # Detach user data as dict (session will close)
             result["user"] = {
                 "email": user.email,
@@ -361,6 +372,8 @@ def _get_auth_context_batched_sync(email: str, jti: Optional[str] = None) -> Dic
             personal_team = team_result.scalar_one_or_none()
             if personal_team:
                 result["personal_team_id"] = personal_team.id
+        else:
+            logger.debug(f"[DB Batched Query] User not found in email_users table for email='{email}'")
 
         # Query 3: Check token revocation (if JTI provided)
         if jti:
@@ -514,7 +527,7 @@ async def get_current_user(
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail=e.message,  # Use plugin's custom error message
-            headers={"WWW-Authenticate": "Bearer"},
+            headers={"WWW-Authenticate": build_www_authenticate_header()},
         )
     except HTTPException:
         # Re-raise HTTP exceptions
@@ -529,7 +542,7 @@ async def get_current_user(
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Authentication required",
-            headers={"WWW-Authenticate": "Bearer"},
+            headers={"WWW-Authenticate": build_www_authenticate_header()},
         )
 
     logger.debug("Attempting authentication with token: %s...", credentials.credentials[:20])
@@ -541,21 +554,37 @@ async def get_current_user(
         payload = await verify_jwt_token_cached(credentials.credentials, request)
 
         logger.debug("JWT token validated successfully")
-        # Extract user identifier (support both new and legacy token formats)
-        email = payload.get("sub")
-        if email is None:
-            # Try legacy format
+        # Extract user identifier (support multiple claim formats)
+        # Priority: email > preferred_username > sub (for OAuth/OIDC compatibility)
+        email = None
+        email_source = None
+        
+        # First try 'email' claim (standard OIDC claim for email)
+        if payload.get("email"):
             email = payload.get("email")
+            email_source = "email"
+        # Then try 'preferred_username' (often contains email in Keycloak)
+        elif payload.get("preferred_username"):
+            email = payload.get("preferred_username")
+            email_source = "preferred_username"
+        # Finally fall back to 'sub' (for internal tokens)
+        elif payload.get("sub"):
+            email = payload.get("sub")
+            email_source = "sub"
 
         if email is None:
-            logger.debug("No email/sub found in JWT payload")
+            logger.error(
+                "No email identifier found in JWT payload. "
+                f"Token claims: {list(payload.keys())}. "
+                "Token must contain 'email', 'preferred_username', or 'sub' claim."
+            )
             raise HTTPException(
                 status_code=status.HTTP_401_UNAUTHORIZED,
                 detail="Invalid token",
-                headers={"WWW-Authenticate": "Bearer"},
+                headers={"WWW-Authenticate": build_www_authenticate_header()},
             )
 
-        logger.debug("JWT authentication successful for email: %s", email)
+        logger.info(f"JWT authentication: extracted email='{email}' from token '{email_source}' claim")
 
         # Extract JTI for revocation check
         jti = payload.get("jti")
@@ -575,7 +604,7 @@ async def get_current_user(
                         raise HTTPException(
                             status_code=status.HTTP_401_UNAUTHORIZED,
                             detail="Token has been revoked",
-                            headers={"WWW-Authenticate": "Bearer"},
+                            headers={"WWW-Authenticate": build_www_authenticate_header()},
                         )
 
                     # Check user active status from cache
@@ -583,7 +612,7 @@ async def get_current_user(
                         raise HTTPException(
                             status_code=status.HTTP_401_UNAUTHORIZED,
                             detail="Account disabled",
-                            headers={"WWW-Authenticate": "Bearer"},
+                            headers={"WWW-Authenticate": build_www_authenticate_header()},
                         )
 
                     # Set team_id from cache
@@ -616,7 +645,7 @@ async def get_current_user(
                     raise HTTPException(
                         status_code=status.HTTP_401_UNAUTHORIZED,
                         detail="Token has been revoked",
-                        headers={"WWW-Authenticate": "Bearer"},
+                        headers={"WWW-Authenticate": build_www_authenticate_header()},
                     )
 
                 # Set team_id (prefer token team, fallback to personal team from batch)
@@ -652,7 +681,7 @@ async def get_current_user(
                         raise HTTPException(
                             status_code=status.HTTP_401_UNAUTHORIZED,
                             detail="Account disabled",
-                            headers={"WWW-Authenticate": "Bearer"},
+                            headers={"WWW-Authenticate": build_www_authenticate_header()},
                         )
                     # Store user for return at end of function
                     # We'll check platform admin case and return below
@@ -662,7 +691,9 @@ async def get_current_user(
 
                 # Handle platform admin case
                 if _batched_user is None:
-                    if email == getattr(settings, "platform_admin_email", "admin@example.com"):
+                    platform_admin_email = getattr(settings, "platform_admin_email", "admin@example.com")
+                    if email == platform_admin_email:
+                        logger.info(f"Creating virtual admin user for platform admin: {email}")
                         _batched_user = EmailUser(
                             email=email,
                             password_hash="",  # nosec B106
@@ -674,10 +705,16 @@ async def get_current_user(
                             updated_at=datetime.now(timezone.utc),
                         )
                     else:
+                        logger.error(
+                            f"User not found in database: email='{email}' (from JWT 'sub' claim). "
+                            f"Platform admin email is '{platform_admin_email}'. "
+                            f"SSO_AUTO_CREATE_USERS={settings.sso_auto_create_users}. "
+                            "To fix: either create user manually in database, or enable JIT provisioning for OAuth tokens."
+                        )
                         raise HTTPException(
                             status_code=status.HTTP_401_UNAUTHORIZED,
                             detail="User not found",
-                            headers={"WWW-Authenticate": "Bearer"},
+                            headers={"WWW-Authenticate": build_www_authenticate_header()},
                         )
 
                 return _batched_user
@@ -695,7 +732,7 @@ async def get_current_user(
                     raise HTTPException(
                         status_code=status.HTTP_401_UNAUTHORIZED,
                         detail="Token has been revoked",
-                        headers={"WWW-Authenticate": "Bearer"},
+                        headers={"WWW-Authenticate": build_www_authenticate_header()},
                     )
             except HTTPException:
                 raise
@@ -730,14 +767,14 @@ async def get_current_user(
                     raise HTTPException(
                         status_code=status.HTTP_401_UNAUTHORIZED,
                         detail="API token expired",
-                        headers={"WWW-Authenticate": "Bearer"},
+                        headers={"WWW-Authenticate": build_www_authenticate_header()},
                     )
 
                 if api_token_info.get("revoked"):
                     raise HTTPException(
                         status_code=status.HTTP_401_UNAUTHORIZED,
                         detail="API token has been revoked",
-                        headers={"WWW-Authenticate": "Bearer"},
+                        headers={"WWW-Authenticate": build_www_authenticate_header()},
                     )
 
                 # Use the email from the API token
@@ -750,7 +787,7 @@ async def get_current_user(
                 raise HTTPException(
                     status_code=status.HTTP_401_UNAUTHORIZED,
                     detail="Invalid authentication credentials",
-                    headers={"WWW-Authenticate": "Bearer"},
+                    headers={"WWW-Authenticate": build_www_authenticate_header()},
                 )
         except HTTPException:
             # Re-raise HTTP exceptions
@@ -761,16 +798,20 @@ async def get_current_user(
             raise HTTPException(
                 status_code=status.HTTP_401_UNAUTHORIZED,
                 detail="Invalid authentication credentials",
-                headers={"WWW-Authenticate": "Bearer"},
+                headers={"WWW-Authenticate": build_www_authenticate_header()},
             )
 
     # Get user from database using fresh session in thread pool
+    logger.debug(f"Looking up user in database: email='{email}'")
     user = await asyncio.to_thread(_get_user_by_email_sync, email)
 
     if user is None:
+        logger.warning(f"User lookup failed: email='{email}' not found in email_users table")
         # Special case for platform admin - if user doesn't exist but token is valid
         # and email matches platform admin, create a virtual admin user object
-        if email == getattr(settings, "platform_admin_email", "admin@example.com"):
+        platform_admin_email = getattr(settings, "platform_admin_email", "admin@example.com")
+        if email == platform_admin_email:
+            logger.info(f"Creating virtual admin user for platform admin: {email}")
             # Create a virtual admin user for authentication purposes
             user = EmailUser(
                 email=email,
@@ -783,17 +824,25 @@ async def get_current_user(
                 updated_at=datetime.now(timezone.utc),
             )
         else:
+            logger.error(
+                f"User not found in database: email='{email}' (from JWT 'sub' claim). "
+                f"Platform admin email is '{platform_admin_email}'. "
+                f"SSO_AUTO_CREATE_USERS={settings.sso_auto_create_users}. "
+                "To fix: either create user manually in database, or enable JIT provisioning for OAuth tokens."
+            )
             raise HTTPException(
                 status_code=status.HTTP_401_UNAUTHORIZED,
                 detail="User not found",
-                headers={"WWW-Authenticate": "Bearer"},
+                headers={"WWW-Authenticate": build_www_authenticate_header()},
             )
+    else:
+        logger.info(f"User found in database: email='{email}', is_active={user.is_active}, is_admin={user.is_admin}")
 
     if not user.is_active:
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Account disabled",
-            headers={"WWW-Authenticate": "Bearer"},
+            headers={"WWW-Authenticate": build_www_authenticate_header()},
         )
 
     return user

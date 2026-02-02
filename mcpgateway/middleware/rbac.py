@@ -27,6 +27,7 @@ from mcpgateway.auth import get_current_user
 from mcpgateway.config import settings
 from mcpgateway.db import SessionLocal
 from mcpgateway.services.permission_service import PermissionService
+from mcpgateway.utils.verify_credentials import build_www_authenticate_header
 
 logger = logging.getLogger(__name__)
 
@@ -149,7 +150,11 @@ async def get_current_user_with_permissions(
                 "team_id": getattr(request.state, "team_id", None),
             }
 
-        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Authorization token required")
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Authorization token required",
+            headers={"WWW-Authenticate": build_www_authenticate_header()},
+        )
 
     try:
         # Create credentials object if we got token from cookie

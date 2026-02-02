@@ -1356,6 +1356,8 @@ class GatewayService:  # pylint: disable=too-many-instance-attributes
                 access_conditions = [
                     and_(DbGateway.team_id == team_id, DbGateway.visibility.in_(["team", "public"])),
                     and_(DbGateway.team_id == team_id, DbGateway.owner_email == user_email),
+                    # Also include public gateways (accessible by everyone regardless of team)
+                    DbGateway.visibility == "public",
                 ]
                 query = query.where(or_(*access_conditions))
             else:
@@ -2698,10 +2700,45 @@ class GatewayService:  # pylint: disable=too-many-instance-attributes
                     else:
                         headers = self._get_auth_headers()
 
-                # Directly use the persistent HTTP client (no async with)
-                response = await self._http_client.post(urljoin(gateway.url, "/rpc"), json=request, headers=headers)
-                response.raise_for_status()
-                result = response.json()
+                def get_httpx_client_factory(
+                    headers: dict[str, str] | None = None,
+                    timeout: httpx.Timeout | None = None,
+                    auth: httpx.Auth | None = None,
+                ) -> httpx.AsyncClient:
+                    """Create httpx client for streamable HTTP calls."""
+                    # First-Party
+                    from mcpgateway.services.http_client_service import get_default_verify, get_http_timeout  # pylint: disable=import-outside-toplevel
+
+                    return httpx.AsyncClient(
+                        verify=get_default_verify(),
+                        follow_redirects=True,
+                        headers=headers,
+                        timeout=timeout if timeout else get_http_timeout(),
+                        auth=auth,
+                        limits=httpx.Limits(
+                            max_connections=settings.httpx_max_connections,
+                            max_keepalive_connections=settings.httpx_max_keepalive_connections,
+                            keepalive_expiry=settings.httpx_keepalive_expiry,
+                        ),
+                    )
+
+                if (gateway.transport or "sse").lower() == "streamablehttp":
+                    # Streamable HTTP path uses MCP client instead of /rpc
+                    async with streamablehttp_client(url=gateway.url, headers=headers, httpx_client_factory=get_httpx_client_factory) as (
+                        read_stream,
+                        write_stream,
+                        _get_session_id,
+                    ):
+                        async with ClientSession(read_stream, write_stream) as session:
+                            rpc_response = await session.call_method(method, params or {})
+                            result = rpc_response.model_dump(by_alias=True)
+                            if "error" in result:
+                                raise GatewayError(f"Gateway error: {result['error'].get('message')}")
+                else:
+                    # SSE/HTTP JSON-RPC path
+                    response = await self._http_client.post(urljoin(gateway.url, "/rpc"), json=request, headers=headers)
+                    response.raise_for_status()
+                    result = response.json()
 
                 # Update last seen timestamp using fresh DB session
                 # (gateway object may be detached from original session)

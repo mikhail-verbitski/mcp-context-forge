@@ -57,7 +57,6 @@ import jwt
 # First-Party
 from mcpgateway.config import settings
 from mcpgateway.services.logging_service import LoggingService
-from mcpgateway.utils.jwt_config_helper import validate_jwt_algo_and_keys
 
 basic_security = HTTPBasic(auto_error=False)
 security = HTTPBearer(auto_error=False)
@@ -65,6 +64,14 @@ security = HTTPBearer(auto_error=False)
 # Initialize logging service first
 logging_service = LoggingService()
 logger = logging_service.get_logger(__name__)
+
+
+def build_www_authenticate_header() -> str:
+    resource_url = settings.oauth_resource_url
+    if not resource_url:
+        return "Bearer"
+    resource_url = resource_url.rstrip("/")
+    return f'Bearer resource_metadata="{resource_url}/.well-known/oauth-protected-resource"'
 
 
 async def verify_jwt_token(token: str) -> dict:
@@ -89,11 +96,30 @@ async def verify_jwt_token(token: str) -> dict:
         HTTPException: If token is invalid, expired, or missing required claims.
     """
     try:
-        validate_jwt_algo_and_keys()
-
-        # Import the verification key helper
+        # Import helpers lazily to avoid circular imports
         # First-Party
-        from mcpgateway.utils.jwt_config_helper import get_jwt_public_key_or_secret
+        from mcpgateway.utils.jwt_config_helper import (
+            get_allowed_jwt_algorithms,
+            get_jwt_verification_key,
+            validate_jwt_verification_algo_and_keys,
+        )
+
+        header = jwt.get_unverified_header(token)
+        header_alg = (header.get("alg") or "").upper()
+        allowed_algorithms = get_allowed_jwt_algorithms()
+        if not header_alg or header_alg not in allowed_algorithms:
+            logger.error(
+                f"JWT algorithm mismatch: token algorithm='{header_alg}', "
+                f"allowed algorithms={allowed_algorithms}. "
+                f"Check JWT_ALGORITHM configuration."
+            )
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail="Invalid token",
+                headers={"WWW-Authenticate": build_www_authenticate_header()},
+            )
+
+        validate_jwt_verification_algo_and_keys(header_alg)
 
         options = {
             "verify_aud": settings.jwt_audience_verification,
@@ -103,12 +129,20 @@ async def verify_jwt_token(token: str) -> dict:
             options["require"] = ["exp"]
 
         decode_kwargs = {
-            "key": get_jwt_public_key_or_secret(),
-            "algorithms": [settings.jwt_algorithm],
+            "key": get_jwt_verification_key(header_alg),
+            "algorithms": [header_alg],
             "options": options,
             "audience": settings.jwt_audience,
             "issuer": settings.jwt_issuer,
         }
+
+        # Log validation parameters at debug level for troubleshooting
+        logger.debug(
+            f"JWT validation: algorithm={header_alg}, "
+            f"expected_issuer={settings.jwt_issuer}, "
+            f"expected_audience={settings.jwt_audience}, "
+            f"audience_verification={settings.jwt_audience_verification}"
+        )
 
         payload = jwt.decode(token, **decode_kwargs)
 
@@ -118,23 +152,79 @@ async def verify_jwt_token(token: str) -> dict:
 
         return payload
 
-    except jwt.MissingRequiredClaimError:
+    except jwt.MissingRequiredClaimError as e:
+        logger.warning(f"JWT missing required claim: {e}")
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Token is missing required expiration claim. Set REQUIRE_TOKEN_EXPIRATION=false to allow.",
-            headers={"WWW-Authenticate": "Bearer"},
+            headers={"WWW-Authenticate": build_www_authenticate_header()},
         )
     except jwt.ExpiredSignatureError:
+        logger.warning("JWT token has expired")
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Token has expired",
-            headers={"WWW-Authenticate": "Bearer"},
+            headers={"WWW-Authenticate": build_www_authenticate_header()},
         )
-    except jwt.PyJWTError:
+    except jwt.InvalidIssuerError as e:
+        # Log detailed issuer mismatch for debugging OAuth/Keycloak integration
+        try:
+            # Decode without verification to get the actual issuer for logging
+            unverified = jwt.decode(token, options={"verify_signature": False})
+            token_issuer = unverified.get("iss", "not set")
+        except Exception:
+            token_issuer = "could not decode"
+        logger.error(
+            f"JWT issuer mismatch: token issuer='{token_issuer}', "
+            f"expected issuer='{settings.jwt_issuer}'. Error: {e}"
+        )
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Invalid token",
-            headers={"WWW-Authenticate": "Bearer"},
+            headers={"WWW-Authenticate": build_www_authenticate_header()},
+        )
+    except jwt.InvalidAudienceError as e:
+        # Log detailed audience mismatch for debugging OAuth/Keycloak integration
+        try:
+            unverified = jwt.decode(token, options={"verify_signature": False})
+            token_audience = unverified.get("aud", "not set")
+        except Exception:
+            token_audience = "could not decode"
+        logger.error(
+            f"JWT audience mismatch: token audience='{token_audience}', "
+            f"expected audience='{settings.jwt_audience}', "
+            f"audience_verification={settings.jwt_audience_verification}. Error: {e}"
+        )
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Invalid token",
+            headers={"WWW-Authenticate": build_www_authenticate_header()},
+        )
+    except jwt.InvalidSignatureError as e:
+        logger.error(
+            f"JWT signature verification failed. This usually means the public key "
+            f"does not match the key used to sign the token. Check JWT_PUBLIC_KEY or "
+            f"JWT_PUBLIC_KEY_PATH configuration. Error: {e}"
+        )
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Invalid token",
+            headers={"WWW-Authenticate": build_www_authenticate_header()},
+        )
+    except jwt.DecodeError as e:
+        logger.error(f"JWT decode error (malformed token): {e}")
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Invalid token",
+            headers={"WWW-Authenticate": build_www_authenticate_header()},
+        )
+    except jwt.PyJWTError as e:
+        # Catch-all for any other JWT errors
+        logger.error(f"JWT validation failed with unexpected error: {type(e).__name__}: {e}")
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Invalid token",
+            headers={"WWW-Authenticate": build_www_authenticate_header()},
         )
 
 
@@ -344,7 +434,7 @@ async def require_auth(request: Request, credentials: Optional[HTTPAuthorization
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Not authenticated",
-            headers={"WWW-Authenticate": "Bearer"},
+            headers={"WWW-Authenticate": build_www_authenticate_header()},
         )
     return await verify_credentials_cached(token, request) if token else "anonymous"
 
@@ -657,7 +747,7 @@ async def require_docs_auth_override(
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Not authenticated",
-            headers={"WWW-Authenticate": "Bearer"},
+            headers={"WWW-Authenticate": build_www_authenticate_header()},
         )
 
     # Validate the JWT token
@@ -866,7 +956,9 @@ async def require_admin_auth(
                 raise HTTPException(status_code=status.HTTP_302_FOUND, detail="Authentication required", headers={"Location": f"{root_path}/admin/login"})
             else:
                 raise HTTPException(
-                    status_code=status.HTTP_401_UNAUTHORIZED, detail="Authentication required. Please login with email/password or use basic auth.", headers={"WWW-Authenticate": "Bearer"}
+                    status_code=status.HTTP_401_UNAUTHORIZED,
+                    detail="Authentication required. Please login with email/password or use basic auth.",
+                    headers={"WWW-Authenticate": build_www_authenticate_header()},
                 )
         else:
             # Re-raise the basic auth error
